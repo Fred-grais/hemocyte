@@ -33,7 +33,7 @@ pub layer Tasks: hemocyte.Handler needs { Mailer } {
 | `hemocyte.Worker {}.drain()?` | Runs what is due and returns, for tests |
 | `hemocyte.dead()?`, `retry(id)?`, `discard(id)?`, `counts()?` | Look after jobs that failed every attempt |
 
-[`mailer/`](mailer/main.blood) is a whole program. A worker runs 5 jobs at once from one queue. Change that with `Worker { queue: "slow", concurrency: 10 }`.
+[`examples/mailer/`](examples/mailer/main.blood) is a whole program. It prints a line instead of sending mail. A worker runs 5 jobs at once from one queue. Change that with `Worker { queue: "slow", concurrency: 10 }`.
 
 ## Good to know
 
