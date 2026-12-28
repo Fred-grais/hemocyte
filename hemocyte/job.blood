@@ -1,0 +1,38 @@
+/// Background jobs kept in the application's own database.
+namespace hemocyte
+
+/// One attempt at a job, as its handler sees it.
+@derive(sql.Row)
+pub struct Job {
+    id: i64
+    queue: str
+    payload: str
+    /// 1 for the first attempt.
+    attempt: i64
+    max_attempts: i64
+}
+
+/// Why a job didn't work. It's saved with the job, so keep secrets out of it.
+@derive(Show)
+pub struct Failed { why: str }
+
+/// The jobs of a program. Write a layer for it, and put what the jobs use in the layer's `needs`.
+///
+/// A job can run more than once: a worker can stop after the work, but before saving that it's
+/// done. Make a repeat harmless, with `job.id` if that helps.
+pub shareable service Handler {
+    fn perform(job: Job) fails { Failed }
+}
+
+/// The value given to `enqueue`.
+pub fn Job.read<J: std.Json>(job: Job) -> J fails { Failed } {
+    try { std.json.decode<J>(job.payload)? } catch { bad => fail Failed { why: "can't read the job: ${bad.format()}" } }
+}
+
+/// How to run a job.
+pub struct Options {
+    queue: str = "default"
+    /// How long to wait before the first attempt.
+    delay_ms: i64 = 0
+    max_attempts: i64 = 10
+}

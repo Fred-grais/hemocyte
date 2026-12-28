@@ -1,0 +1,43 @@
+# The finish gate, on every push. Standard runners cost nothing for public repositories.
+name: check
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      # Actions are pinned to commits, because a tag can be moved.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-${{ matrix.os }}-${{ hashFiles('workspace.blood', 'package.lock') }}
+      - name: Install Clang and PostgreSQL
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends clang lld postgresql
+      - name: Install Blood
+        run: |
+          sh tools/setup.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check
+        env:
+          HEMOCYTE_NO_SKIPS: "1"
+        run: sh tools/check.sh

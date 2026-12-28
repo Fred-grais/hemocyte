@@ -1,0 +1,109 @@
+namespace hemocyte
+
+/// Runs the jobs of one queue.
+pub struct Worker {
+    queue: str = "default"
+    /// How many jobs run at once.
+    concurrency: u64 = 5
+    /// How long to wait before looking again when nothing is due.
+    poll_ms: i64 = 1_000
+    /// How long a job stays with a worker that no longer answers. A working one renews it.
+    lease_ms: i64 = 60_000
+}
+
+/// Works until SIGINT or SIGTERM, then lets the jobs that run finish.
+pub fn Worker.run(w: Worker) needs { sql.Db, Handler, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.Log } fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let stop = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move stop)
+    scope {
+        let work = fork { w.run_until(stop) }
+        stop_on_signal(signals, stop)
+        std.tasks.Task.join_ok(move work)
+    }
+}
+
+priv fn stop_on_signal(signals: std.sys.SignalWatcher, stop: std.sync.WaitFlag) needs { std.sys.Signals, std.Log } {
+    try { let _ = std.sys.Signals.wait(signals, .None)? } catch { std.sys.IoError { .. } => std.Log.error("hemocyte: can't wait for signals, so stopping") }
+    stop.notify_all()
+}
+
+/// Works until `stop` is set, then lets the jobs that run finish.
+pub fn Worker.run_until(w: Worker, stop: std.sync.WaitFlag) needs { sql.Db, Handler, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let held: std.sync.Mutex<Vec<Held>> = std.sync.Mutex.new([])
+    let idle = std.sync.WaitFlag.new()
+    let _ = all {
+        renew(w, held, idle)
+        { serve_all(w, w.concurrency, held, stop); idle.notify_all() }
+    }
+    std.sync.WaitFlag.close(move idle)
+    let _ = std.sync.Mutex.into_inner(move held)
+}
+
+/// Runs the jobs that are due now, one after the other, and gives how many attempts were made.
+/// For tests and scripts.
+pub fn Worker.drain(w: Worker) -> u64 needs { sql.Db, Handler, std.sys.Clock, std.Log } fails { sql.Error } {
+    let ran = 0u64
+    while claim(w.queue, w.lease_ms)? is .Some(job) {
+        attempt(job)?
+        ran += 1
+    }
+    ran
+}
+
+@derive(Copy)
+priv struct Held { id: i64, attempt: i64 }
+
+/// Starts `n` loops and waits for them all.
+priv fn serve_all(w: Worker, n: u64, held: std.sync.Mutex<Vec<Held>>, stop: std.sync.WaitFlag) needs { sql.Db, Handler, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    scope {
+        let loops = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..n { loops.push(move fork { w.serve(held, stop) }) }
+        std.Vec.drain_with(move loops) { move one => std.tasks.Task.join_ok(move one) }
+    }
+}
+
+/// One of the loops that run jobs. A database that fails for a moment must not end it.
+priv fn Worker.serve(w: Worker, held: std.sync.Mutex<Vec<Held>>, stop: std.sync.WaitFlag) needs { sql.Db, Handler, std.sys.Clock, std.Log } {
+    while !stop.is_set() {
+        let worked = try { w.serve_one(held)? } catch { e => { std.Log.error("hemocyte: the database failed: $e"); false } }
+        if !worked { let _ = stop.wait_timeout((w.poll_ms * 1_000_000).to_u64()) }
+    }
+}
+
+priv fn Worker.serve_one(w: Worker, held: std.sync.Mutex<Vec<Held>>) -> bool needs { sql.Db, Handler, std.sys.Clock, std.Log } fails { sql.Error } {
+    if claim(w.queue, w.lease_ms)? is .Some(job) {
+        let id = job.id
+        held.with { mut h => h.push(Held { id, attempt: job.attempt }) }
+        defer held.with { mut h => h.retain { x => x.id != id } }
+        attempt(job)?
+        true
+    } else { false }
+}
+
+priv fn attempt(job: Job) needs { sql.Db, Handler, std.sys.Clock, std.Log } fails { sql.Error } {
+    // Only happens when every worker that took it died.
+    if job.attempt > job.max_attempts {
+        put_back(job, "its worker stopped before the job was done")?
+        return
+    }
+    let failed: Option<str> = try { Handler.perform(job)?; .None } catch { Failed { why } => .Some(why.clone()) }
+    match failed {
+        .None => finish(job)?
+        .Some(why) => {
+            std.Log.warn("hemocyte: job ${job.id} failed, attempt ${job.attempt} of ${job.max_attempts}: $why")
+            put_back(job, why)?
+        }
+    }
+}
+
+/// Keeps the jobs that run from being taken by another worker.
+priv fn renew(w: Worker, held: std.sync.Mutex<Vec<Held>>, idle: std.sync.WaitFlag) needs { sql.Db, std.sys.Clock, std.Log } {
+    while !idle.wait_timeout((w.lease_ms * 1_000_000 / 3).to_u64()) {
+        let now: Vec<Held> = held.with { h => h.clone() }
+        for x in now {
+            try { hold(x.id, x.attempt, w.lease_ms)? } catch { e => std.Log.error("hemocyte: can't renew job ${x.id}: $e") }
+        }
+    }
+}

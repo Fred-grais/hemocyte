@@ -1,0 +1,87 @@
+namespace mailer
+
+// These run on SQLite in memory. tools/test-databases.sh covers files, PostgreSQL and crashes.
+
+priv layer Quiet: hemocyte.Handler {
+    fn perform(job: hemocyte.Job) fails { hemocyte.Failed } {
+        if job.read<Task>()? is .Broken { fail hemocyte.Failed { why: "no" } }
+    }
+}
+
+test "a job runs once and is gone" {
+    provide { std.sys.Clock.Test, std.Log.Null, sql.sqlite.Memory, Quiet } {
+        hemocyte.setup()?
+        let _ = hemocyte.enqueue(Task.Welcome { to: "ada" })?
+        assert hemocyte.Worker {}.drain()? == 1
+        assert hemocyte.Worker {}.drain()? == 0
+        assert hemocyte.counts()? == hemocyte.Counts { live: 0, dead: 0 }
+    }
+}
+
+test "setup can run twice" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } { hemocyte.setup()?; hemocyte.setup()? }
+}
+
+priv struct Undo {}
+
+priv fn add_and_undo() needs { sql.Db, std.sys.Clock } fails { sql.Error, Undo } {
+    sql.tx_write { tx =>
+        let _ = hemocyte.enqueue_in(tx, Task.Broken)?
+        fail Undo {}
+    }?
+}
+
+test "a job in a transaction is undone with it" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        hemocyte.setup()?
+        try { add_and_undo()? } catch { Undo {} => (), _ => assert false }
+        assert hemocyte.counts()?.live == 0
+        sql.tx_write { tx => { let _ = hemocyte.enqueue_in(tx, Task.Broken)? } }?
+        assert hemocyte.counts()?.live == 1
+    }
+}
+
+test "a failed job waits longer each time, then is dead until retried" {
+    provide { std.sys.Clock.Test, std.Log.Null, sql.sqlite.Memory, Quiet } {
+        hemocyte.setup()?
+        let id = hemocyte.enqueue(Task.Broken, .{ max_attempts: 3 })?
+        let w = hemocyte.Worker {}
+        assert w.drain()? == 1
+        std.sys.Clock.TestControl.advance(std.time.millis(14_999))
+        assert w.drain()? == 0
+        std.sys.Clock.TestControl.advance(std.time.millis(1))
+        assert w.drain()? == 1
+        std.sys.Clock.TestControl.advance(std.time.millis(29_999))
+        assert w.drain()? == 0
+        std.sys.Clock.TestControl.advance(std.time.millis(1))
+        assert w.drain()? == 1
+        assert hemocyte.counts()? == hemocyte.Counts { live: 0, dead: 1 }
+        assert (hemocyte.dead()?[0].error ?? "") == "no"
+        assert hemocyte.retry(id)?
+        assert !hemocyte.retry(id)?
+        assert w.drain()? == 1
+        assert hemocyte.discard(id)?
+        assert hemocyte.counts()? == hemocyte.Counts { live: 0, dead: 0 }
+    }
+}
+
+test "a delayed job waits, and queues are separate" {
+    provide { std.sys.Clock.Test, std.Log.Null, sql.sqlite.Memory, Quiet } {
+        hemocyte.setup()?
+        let _ = hemocyte.enqueue(Task.Welcome { to: "a" }, .{ delay_ms: 1000 })?
+        let _ = hemocyte.enqueue(Task.Welcome { to: "b" }, .{ queue: "mail" })?
+        assert hemocyte.Worker {}.drain()? == 0
+        assert hemocyte.Worker { queue: "mail" }.drain()? == 1
+        std.sys.Clock.TestControl.advance(std.time.millis(1000))
+        assert hemocyte.Worker {}.drain()? == 1
+    }
+}
+
+test "a job that can't be read fails" {
+    provide { std.sys.Clock.Test, std.Log.Null, sql.sqlite.Memory, Quiet } {
+        hemocyte.setup()?
+        let _ = hemocyte.enqueue(42i64, .{ max_attempts: 1 })?
+        assert hemocyte.Worker {}.drain()? == 1
+        assert (hemocyte.dead()?[0].error ?? "").starts_with("can't read the job")
+    }
+}

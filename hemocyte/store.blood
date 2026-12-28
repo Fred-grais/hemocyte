@@ -1,0 +1,109 @@
+namespace hemocyte
+
+priv const LONGEST_WAIT_MS: i64 = 86_400_000
+
+/// Creates the table if it's missing. Call it when you deploy, not from several programs at once.
+pub fn setup() needs { sql.Db } fails { sql.Error } {
+    let id = match sql.Db.dialect() {
+        .Postgres => "BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY"
+        .Sqlite => "INTEGER PRIMARY KEY AUTOINCREMENT"
+        _ => fail .Usage
+    }
+    sql.exec_script("CREATE TABLE IF NOT EXISTS hemocyte_jobs (id $id, queue TEXT NOT NULL, payload TEXT NOT NULL, attempt BIGINT NOT NULL DEFAULT 0, max_attempts BIGINT NOT NULL, run_at BIGINT NOT NULL, dead BIGINT NOT NULL DEFAULT 0, error TEXT)")?
+    sql.exec_script("CREATE INDEX IF NOT EXISTS hemocyte_jobs_next ON hemocyte_jobs (queue, run_at, id) WHERE dead = 0")?
+}
+
+/// Adds a job and gives its id.
+pub fn enqueue<J: std.Json>(job: J, options: Options = Options {}) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id: i64 = insertion(std.json.encode(job), options)?.scalar()?
+    id
+}
+
+/// Adds a job that exists only if `tx` commits.
+pub fn enqueue_in<J: std.Json>(tx: sql.Tx, job: J, options: Options = Options {}) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id: i64 = tx.scalar(insertion(std.json.encode(job), options)?)?
+    id
+}
+
+priv fn insertion(payload: str, options: Options) -> sql.Query needs { std.sys.Clock } fails { sql.Error } {
+    if options.max_attempts < 1 || options.delay_ms < 0 { fail .Usage }
+    let queue = options.queue.clone()
+    let max_attempts = options.max_attempts
+    let run_at = now_ms() + options.delay_ms
+    sql"INSERT INTO hemocyte_jobs (queue, payload, max_attempts, run_at) VALUES ($queue, $payload, $max_attempts, $run_at) RETURNING id"
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+/// Takes the next job that is due. `run_at` is when anyone may take a job, so holding one means
+/// moving it `lease_ms` ahead. If its worker dies, that time comes and another worker takes it.
+fn claim(queue: str, lease_ms: i64) -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms()
+    let until = now + lease_ms
+    if sql.Db.dialect() is .Postgres {
+        sql"UPDATE hemocyte_jobs SET attempt = attempt + 1, run_at = $until WHERE id = (SELECT id FROM hemocyte_jobs WHERE queue = $queue AND dead = 0 AND run_at <= $now ORDER BY run_at, id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, queue, payload, attempt, max_attempts".returning_opt<Job>()?
+    } else {
+        sql"UPDATE hemocyte_jobs SET attempt = attempt + 1, run_at = $until WHERE id = (SELECT id FROM hemocyte_jobs WHERE queue = $queue AND dead = 0 AND run_at <= $now ORDER BY run_at, id LIMIT 1) RETURNING id, queue, payload, attempt, max_attempts".returning_opt<Job>()?
+    }
+}
+
+// `attempt` only ever grows, so it tells whether the job is still ours: a worker that lost its job
+// to another one changes nothing here.
+
+fn hold(id: i64, attempt: i64, lease_ms: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let until = now_ms() + lease_ms
+    let _ = sql"UPDATE hemocyte_jobs SET run_at = $until WHERE id = $id AND attempt = $attempt AND dead = 0".exec()?
+}
+
+fn finish(job: Job) needs { sql.Db } fails { sql.Error } {
+    let id = job.id
+    let attempt = job.attempt
+    let _ = sql"DELETE FROM hemocyte_jobs WHERE id = $id AND attempt = $attempt".exec()?
+}
+
+/// Plans the next attempt, or gives up after the last one.
+fn put_back(job: Job, why: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id = job.id
+    let attempt = job.attempt
+    let dead: i64 = if attempt >= job.max_attempts { 1 } else { 0 }
+    let run_at = now_ms() + wait_ms(attempt)
+    let _ = sql"UPDATE hemocyte_jobs SET dead = $dead, run_at = $run_at, error = $why WHERE id = $id AND attempt = $attempt".exec()?
+}
+
+/// 15 s after the first attempt, then twice as long each time, up to a day.
+fn wait_ms(attempt: i64) -> i64 {
+    let wait = 15_000
+    for _ in 1..attempt {
+        if wait >= LONGEST_WAIT_MS { return LONGEST_WAIT_MS }
+        wait *= 2
+    }
+    std.num.min(wait, LONGEST_WAIT_MS)
+}
+
+@derive(sql.Row, Show)
+pub struct Dead { id: i64, queue: str, payload: str, attempt: i64, error: Option<str> }
+
+/// Jobs that failed every attempt, newest first.
+pub fn dead(limit: i64 = 50) -> Vec<Dead> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, queue, payload, attempt, error FROM hemocyte_jobs WHERE dead = 1 ORDER BY id DESC LIMIT $limit".query_as<Dead>()?
+}
+
+/// Gives a dead job more attempts, starting now. False if there is no such dead job.
+pub fn retry(id: i64, attempts: i64 = 1) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if attempts < 1 { fail .Usage }
+    let now = now_ms()
+    sql"UPDATE hemocyte_jobs SET dead = 0, run_at = $now, max_attempts = attempt + $attempts WHERE id = $id AND dead = 1".exec()? == 1
+}
+
+/// Deletes a dead job. False if there is no such dead job.
+pub fn discard(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM hemocyte_jobs WHERE id = $id AND dead = 1".exec()? == 1
+}
+
+/// How many jobs wait or run, and how many are dead.
+@derive(sql.Row, Show, Eq)
+pub struct Counts { live: i64, dead: i64 }
+
+pub fn counts() -> Counts needs { sql.Db } fails { sql.Error } {
+    sql"SELECT CAST(COALESCE(SUM(1 - dead), 0) AS BIGINT) AS live, CAST(COALESCE(SUM(dead), 0) AS BIGINT) AS dead FROM hemocyte_jobs".query_one<Counts>()?
+}

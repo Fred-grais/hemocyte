@@ -1,0 +1,56 @@
+namespace mailer
+
+@derive(std.Json)
+pub enum Task { Welcome { to: str }, Slow { ms: i64 }, Broken }
+
+/// How each job is done. A real one would need a mail service here.
+pub layer Tasks: hemocyte.Handler needs { std.sys.Clock, std.sys.Stdio } {
+    fn perform(job: hemocyte.Job) fails { hemocyte.Failed } {
+        match job.read<Task>()? {
+            .Welcome { to } => say("${job.id} welcome $to")
+            .Slow { ms } => { std.time.sleep(std.time.millis(ms)); say("${job.id} slept") }
+            .Broken => fail hemocyte.Failed { why: "broken on purpose" }
+        }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("DATABASE_URL") ?? "sqlite:mailer.db"
+        try {
+            if url.starts_with("sqlite:") {
+                provide { std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Open(url[7..].clone(), .{}), Tasks } { status() }
+            } else {
+                let pool = sql.pg.PoolConfig.from_pg(pg.Config.from_url(url)?)
+                provide { std.tasks.PoolTasks, std.Log.Null, sql.pg.Open(pool), Tasks } { status() }
+            }
+        } catch {
+            // Not the reason: it could repeat the password in the address.
+            _ => { std.sys.Stdio.eprintln("mailer: can't open the database in DATABASE_URL"); 1 }
+        }
+    }
+}
+
+priv fn status() -> u8 needs { sql.Db, hemocyte.Handler, std.sys.Clock, std.sys.Env, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.Log } {
+    try { run()?; 0 } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("mailer: can't watch for signals"); 1 }
+        e => { std.sys.Stdio.eprintln("mailer: the database failed: $e"); 1 }
+    }
+}
+
+priv fn run() needs { sql.Db, hemocyte.Handler, std.sys.Clock, std.sys.Env, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.Log } fails { sql.Error, std.sys.IoError } {
+    let arg = std.sys.Env.arg(1) ?? ""
+    match std.sys.Env.arg(0) ?? "" {
+        "setup" => hemocyte.setup()?
+        "welcome" => { let _ = hemocyte.enqueue(Task.Welcome { to: arg })? }
+        "slow" => { let _ = hemocyte.enqueue(Task.Slow { ms: std.num.parse_i64(arg) ?? 1000 })? }
+        "break" => { let _ = hemocyte.enqueue(Task.Broken, .{ max_attempts: 1 })? }
+        // The example's leases are short so that its tests don't wait long.
+        "work" => hemocyte.Worker { poll_ms: 200, lease_ms: 1_500 }.run()?
+        "dead" => for d in hemocyte.dead()? { say("${d.id} ${d.payload}: ${d.error ?? ""}") }
+        "counts" => { let c = hemocyte.counts()?; say("live ${c.live}, dead ${c.dead}") }
+        _ => std.sys.Stdio.eprintln("usage: mailer setup | welcome NAME | slow MS | break | work | dead | counts")
+    }
+}

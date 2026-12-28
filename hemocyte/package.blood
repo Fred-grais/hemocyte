@@ -1,0 +1,10 @@
+/// Background jobs kept in the database you already have.
+Package {
+    name: "hemocyte"
+    version: "0.1.0"
+    // .Process is for SIGINT and SIGTERM, which stop a worker.
+    caps: [.Clock, .Process, .Scheduler]
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+}
