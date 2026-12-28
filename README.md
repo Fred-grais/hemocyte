@@ -123,6 +123,8 @@ sh tools/check.sh   # every test
 
 The database tests start real workers on SQLite and PostgreSQL, kill one in the middle of a job, and check that no job is lost. After changing what the example prints, redraw the pictures with `python3 tools/make-images.py`.
 
+To report a security problem, see [SECURITY.md](SECURITY.md).
+
 ## License
 
 [MIT](LICENSE), © 2026 Grais Frédéric. The pictures use [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), under the [SIL Open Font License](docs/assets/font/OFL.txt).
