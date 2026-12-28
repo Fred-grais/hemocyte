@@ -84,12 +84,21 @@ def demo():
             for part, colour in parts: put(part, colour)
             newline()
 
-    command("./mailer setup")
+    def note(s):
+        nonlocal now
+        now += 0.5
+        put("# " + s, AMBER)
+        now += 0.9
+        newline()
+
+    note("Your app adds jobs. They wait in its database.")
     command("./mailer welcome ada")
-    command("./mailer break")
+    command("./mailer welcome grace")
     command("./mailer counts", [("live 2, dead 0", PALE)])
-    command("./mailer work", [("1 welcome ada", GREEN)], [("^C", DIM)], wait=0.9)
-    command("./mailer dead", [('2 "Broken": broken on purpose', SOFT)])
+    newline()
+    note("A worker, a separate process, does them.")
+    command("./mailer work", [("1 welcome ada", GREEN)], [("2 welcome grace", GREEN)], [("^C", DIM)], wait=0.7)
+    command("./mailer counts", [("live 0, dead 0", PALE)])
     put("$ ", DIM)
     total = now + 5
 

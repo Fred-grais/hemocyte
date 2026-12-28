@@ -13,9 +13,9 @@
 `hemocyte` runs work in the background of a [Blood](https://blood-lang.org) program: sending mail, building reports, calling slow services. Jobs are rows in your own database, so there is no extra server to run.
 
 <div align="center">
-<img src="docs/assets/demo.svg" alt="A session: two jobs are added, a worker runs one of them, and the other is listed as dead with its reason" width="820">
+<img src="docs/assets/demo.svg" alt="A session: an app adds two jobs, which wait in its database. Then a worker, a separate process, does both" width="820">
 <br>
-<sub>Real output from <a href="examples/mailer/main.blood"><code>examples/mailer</code></a>. The colors are the picture's own.</sub>
+<sub><code>mailer</code> is the <a href="examples/mailer/main.blood">example program</a>. The output is real, the colors and comments are the picture's own.</sub>
 </div>
 
 ## Highlights
