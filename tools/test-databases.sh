@@ -35,6 +35,11 @@ until_true "60 jobs weren't done" empty
 [ "$(cat "$work/a.out" "$work/b.out" | sort -u | wc -l)" -eq 60 ] && [ "$(cat "$work/a.out" "$work/b.out" | wc -l)" -eq 60 ] || fail "a job was lost or ran twice"
 echo "$kind: 60 jobs, $(wc -l < "$work/a.out") and $(wc -l < "$work/b.out")"
 
+# Jobs use the database themselves, several at once.
+i=0; while [ $i -lt 20 ]; do "$m" count; i=$((i + 1)); done
+until_true "jobs that use the database weren't done" empty
+[ "$(cat "$work/a.out" "$work/b.out" | grep -c counted)" -eq 20 ] || fail "a job that uses the database was lost or ran twice"
+
 # Longer than the 1.5 s lease, with another worker ready to take it.
 "$m" slow 4000; until_true "the long job wasn't done" empty
 [ "$(cat "$work/a.out" "$work/b.out" | grep -c slept)" -eq 1 ] || fail "a long job ran twice"

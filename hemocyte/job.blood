@@ -20,7 +20,7 @@ pub struct Failed { why: str }
 ///
 /// A job can run more than once: a worker can stop after the work, but before saving that it's
 /// done. Make a repeat harmless, with `job.id` if that helps.
-pub shareable service Handler {
+pub service Handler {
     fn perform(job: Job) fails { Failed }
 }
 
